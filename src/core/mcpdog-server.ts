@@ -54,6 +54,23 @@ function isSameToolsConfig(a: MCPServerConfig['toolsConfig'], b: MCPServerConfig
   return canonicalize(a ?? null) === canonicalize(b ?? null);
 }
 
+/**
+ * 未连接 HTTP 子服务器的自动重连退避（毫秒）。
+ *
+ * MCPDog 常作为开机自启的前置网关，比下游 server（SSH MCP Server、SmomPublish 等）
+ * 更早起来；启动时的 connectAll 只会拿到 ECONNREFUSED，而它本身不重试 ——
+ * 下游随后就绪也没人再连，只能手工点重连。这里在首轮连接结束后，对仍未连上的
+ * HTTP server 按此表退避重试；到最后一档后保持固定间隔、不放弃，
+ * 因为下游可能在任何时刻才被启动。
+ *
+ * 只覆盖 http-sse / streamable-http：stdio 子进程的失败与崩溃由 adapter
+ * 自身的黑名单/恢复机制处理，外部再重试会干扰其崩溃计数。
+ */
+const RECONNECT_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000] as const;
+
+/** 自动重连巡检节拍：到点才真正发起连接，避免为每个 server 各养一个定时器 */
+const RECONNECT_TICK_MS = 1_000;
+
 export class MCPDogServer extends EventEmitter {
   private configManager: ConfigManager;
   private toolRouter: ToolRouter;
@@ -61,6 +78,14 @@ export class MCPDogServer extends EventEmitter {
   private isInitialized: boolean = false;
   private requestId: number = 1;
   private isStarted: boolean = false; // Prevent duplicate starts
+
+  /** 未连接 HTTP server 的重连状态：attempts 决定退避档位，nextAttemptAt 是下次尝试时间 */
+  private reconnectState = new Map<string, { attempts: number; nextAttemptAt: number }>();
+  /** 正在重连的 server：巡检节拍可能与耗时握手叠加，用它挡掉并发 connect */
+  private reconnecting = new Set<string>();
+  private reconnectTimer?: NodeJS.Timeout;
+  /** 进行中的连接编排轮数：>0 时巡检只观察不重连，交给 connectAll 自己完成 */
+  private connectRoundInFlight: number = 0;
 
   constructor(configManager: ConfigManager) {
     super();
@@ -172,6 +197,9 @@ export class MCPDogServer extends EventEmitter {
       // Initialize adapters
       await this.initializeAdapters();
       
+      // 下游可能比网关晚启动：挂上自动重连巡检（stop() 会清除）
+      this.startReconnectWatcher();
+
       console.error(`[SERVER] MCPDog Server started successfully (PID: ${process.pid})`);
       this.emit('started');
       
@@ -189,6 +217,9 @@ export class MCPDogServer extends EventEmitter {
       // Stop config watching
       this.configManager.stopWatching();
       
+      // 先停巡检，否则 disconnectAll 期间定时器可能把刚断开的 server 又连回来
+      this.stopReconnectWatcher();
+
       // Disconnect all adapters
       await this.toolRouter.disconnectAll();
 
@@ -232,6 +263,8 @@ export class MCPDogServer extends EventEmitter {
   }
 
   private connectAdaptersInBackground(): void {
+    // 记一轮在飞：巡检看到未连接项时先不动手，避免与 connectAll 抢同一个 server
+    this.connectRoundInFlight += 1;
     // Do not use await, let connections happen in the background
     this.toolRouter.connectAll({
       timeout: 5000,  // 5 second timeout to avoid long waits for problematic servers
@@ -241,7 +274,103 @@ export class MCPDogServer extends EventEmitter {
     }).catch(error => {
       console.error(`[SERVER] ❌ Error during background server connection:`, error);
       // Do not throw error, let server continue running
+    }).finally(() => {
+      this.connectRoundInFlight = Math.max(0, this.connectRoundInFlight - 1);
     });
+  }
+
+  private startReconnectWatcher(): void {
+    if (this.reconnectTimer) return;
+    const timer = setInterval(() => {
+      void this.retryDisconnectedServers();
+    }, RECONNECT_TICK_MS);
+    // 兜底：即使漏了 stopReconnectWatcher，也不让巡检定时器拖住进程退出
+    timer.unref?.();
+    this.reconnectTimer = timer;
+    console.error(`[SERVER] 🔁 Auto-reconnect watcher started (tick: ${RECONNECT_TICK_MS}ms)`);
+  }
+
+  private stopReconnectWatcher(): void {
+    if (this.reconnectTimer) {
+      clearInterval(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+      console.error(`[SERVER] 🔁 Auto-reconnect watcher stopped`);
+    }
+    this.reconnectState.clear();
+    this.reconnecting.clear();
+  }
+
+  /** 自动重连只管 HTTP 类传输：stdio 失败由 adapter 内部的黑名单/恢复机制处理 */
+  private shouldAutoReconnect(adapter: ServerAdapter): boolean {
+    if (adapter.isConnected) return false;
+    return adapter.config.transport === 'http-sse' || adapter.config.transport === 'streamable-http';
+  }
+
+  /**
+   * 巡检未连接的 HTTP server：
+   * - 首轮连接编排进行中时只观察（交给 connectAll）；
+   * - 新发现的未连接项先登记，按退避表的首档（2s）安排首次重试；
+   * - 到点的项交给 ToolRouter.forceReconnectServer —— 它连接成功会让 adapter
+   *   发 'connected'，ToolRouter 随即刷新工具路由并通知客户端，无需人工再点重连。
+   */
+  private async retryDisconnectedServers(): Promise<void> {
+    if (!this.isStarted) return;
+
+    const adapters = this.toolRouter.getAllAdapters();
+    const alive = new Set(adapters.map((adapter) => adapter.name));
+    for (const name of Array.from(this.reconnectState.keys())) {
+      if (!alive.has(name)) this.reconnectState.delete(name);
+    }
+
+    const now = Date.now();
+    for (const adapter of adapters) {
+      if (adapter.isConnected) {
+        if (this.reconnectState.delete(adapter.name)) {
+          console.error(`[SERVER] ✅ ${adapter.name} connected, auto-reconnect schedule cleared`);
+        }
+        continue;
+      }
+      if (!this.shouldAutoReconnect(adapter)) continue;
+
+      const state = this.reconnectState.get(adapter.name);
+      if (!state) {
+        if (this.connectRoundInFlight > 0) continue;
+        this.reconnectState.set(adapter.name, {
+          attempts: 0,
+          nextAttemptAt: now + RECONNECT_BACKOFF_MS[0],
+        });
+        continue;
+      }
+      if (now < state.nextAttemptAt || this.reconnecting.has(adapter.name)) continue;
+      // 不 await：一个慢握手不应阻塞同一拍里其他 server 的重试
+      void this.attemptReconnect(adapter);
+    }
+  }
+
+  private async attemptReconnect(adapter: ServerAdapter): Promise<void> {
+    this.reconnecting.add(adapter.name);
+    const previous = this.reconnectState.get(adapter.name) ?? { attempts: 0, nextAttemptAt: 0 };
+    const attempts = previous.attempts + 1;
+
+    try {
+      const reconnected = await this.toolRouter.forceReconnectServer(adapter.name);
+      if (reconnected) {
+        this.reconnectState.delete(adapter.name);
+        console.error(`[SERVER] ✅ ${adapter.name} auto-reconnected (attempt ${attempts})`);
+        return;
+      }
+      const delay = RECONNECT_BACKOFF_MS[Math.min(attempts - 1, RECONNECT_BACKOFF_MS.length - 1)];
+      this.reconnectState.set(adapter.name, {
+        attempts,
+        nextAttemptAt: Date.now() + delay,
+      });
+      // 退避到 60s 后是本功能的常态（上游一直没起），只在首败和每 10 次（约 10 分钟）留痕
+      if (attempts === 1 || attempts % 10 === 0) {
+        console.error(`[SERVER] ⏳ ${adapter.name} still unreachable (attempt ${attempts}), next retry in ${delay}ms`);
+      }
+    } finally {
+      this.reconnecting.delete(adapter.name);
+    }
   }
 
   private async createAndAddAdapter(serverName: string, config: MCPServerConfig): Promise<void> {
