@@ -9,12 +9,14 @@ import {
   Loader2,
   Zap,
   Plus,
-  ExternalLink
+  ExternalLink,
+  Download
 } from 'lucide-react';
 import { useConfigStore } from '../store/configStore';
 import { ServerWithTools } from '../types/config';
 import { ToolsPanel } from './ToolsPanel';
 import { ServerLogs } from './ServerLogs';
+import { ExportConfigModal } from './ExportConfigModal';
 import { apiClient } from '../utils/api';
 
 // Server name validation pattern
@@ -32,6 +34,7 @@ export const ServerPanel: React.FC<ServerPanelProps> = ({ server, refreshServerT
   const [isToggling, setIsToggling] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
   const [nameValidation, setNameValidation] = useState<{ valid: boolean; error?: string; suggestions?: string[] }>({ valid: true });
+  const [showExport, setShowExport] = useState(false);
   
   const { 
     updateServerConfig, 
@@ -117,6 +120,11 @@ export const ServerPanel: React.FC<ServerPanelProps> = ({ server, refreshServerT
         setIsToggling(false);
       }, 1500);
     }
+  };
+
+  // 导出当前服务器配置：弹窗展示与「导入 Claude MCP」一致的 JSON，可直接复制
+  const handleExportConfig = () => {
+    setShowExport(true);
   };
 
   // 重试连接：复用启用开关的重连机制——禁用移除旧适配器，再启用重建并发起连接
@@ -399,6 +407,15 @@ export const ServerPanel: React.FC<ServerPanelProps> = ({ server, refreshServerT
               <ExternalLink className="h-5 w-5" />
             </a>
           )}
+
+          {/* 导出当前 MCP 配置（JSON，与导入格式一致） */}
+          <button
+            onClick={handleExportConfig}
+            className="btn btn-ghost btn-square"
+            title="导出该 MCP 配置（JSON）"
+          >
+            <Download className="h-5 w-5" />
+          </button>
 
           {/* Retry connection button */}
           <button
@@ -793,6 +810,10 @@ export const ServerPanel: React.FC<ServerPanelProps> = ({ server, refreshServerT
           <ServerLogs serverName={server?.name} />
         )}
       </div>
+
+      {showExport && (
+        <ExportConfigModal server={server} onClose={() => setShowExport(false)} />
+      )}
     </div>
   );
 };
