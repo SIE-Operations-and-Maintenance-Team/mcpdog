@@ -2,6 +2,12 @@
 
 本项目所有显著变更都会记录在此文件中。
 
+## [1.1.10] - 2026-11-10
+
+- **新增（导出当前 MCP 配置）**：服务器详情页右上角新增「导出该 MCP 配置（JSON）」按钮，弹窗展示当前服务器的配置并支持一键复制；导出的 JSON 与「导入 Claude MCP」/「添加服务器 → JSON」格式一致（`{"mcpServers": {...}}`），复制出去可直接再导入。
+  - stdio 输出 `command`/`args`/`cwd`/`env`；HTTP+SSE 输出 `type: "sse"` + `url`；Streamable HTTP 输出 `type: "http"` + `url`；远程传输带 `headers`。
+  - 已禁用的服务器带 `disabled: true`，重新导入后仍保持禁用状态。
+
 ## [1.1.9] - 2026-11-02
 
 - **修复（下游晚启动时永久离线）**：MCPDog 作为开机自启的前置网关时，常比 SSH MCP Server、SmomPublish 等下游先起来；首轮 `connectAll` 拿到 ECONNREFUSED 后不再重试，下游随后就绪也不会被接上，只能到界面手动点「重试」。

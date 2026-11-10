@@ -1,6 +1,6 @@
 {
   "name": "@keysqiu/mcpdog",
-  "version": "1.1.9",
+  "version": "1.1.10",
   "description": "MCPDog - MCP 服务器统一管理网关（SIE 运维团队维护版）",
   "main": "dist/index.js",
   "type": "module",
