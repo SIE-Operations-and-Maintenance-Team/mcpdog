@@ -2,6 +2,17 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer base {
+  /*
+   * daisyUI 在页面出现 .modal-open 时会给 :root 加 scrollbar-gutter: stable，
+   * 凭空预留一条滚动条槽（约 15px），导致打开弹窗时整页内容被向内挤窄。
+   * 本应用根节点锁定视口高度、整页不滚动（见 App.tsx），该预留没有意义，覆盖掉。
+   */
+  :root:has(.modal-open) {
+    scrollbar-gutter: auto;
+  }
+}
+
 @layer components {
   /* Custom scrollbar */
   .scrollbar-thin::-webkit-scrollbar {
