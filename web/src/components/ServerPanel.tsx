@@ -10,7 +10,7 @@ import {
   Zap,
   Plus,
   ExternalLink,
-  Download
+  Upload
 } from 'lucide-react';
 import { useConfigStore } from '../store/configStore';
 import { ServerWithTools } from '../types/config';
@@ -414,7 +414,7 @@ export const ServerPanel: React.FC<ServerPanelProps> = ({ server, refreshServerT
             className="btn btn-ghost btn-square"
             title="导出该 MCP 配置（JSON）"
           >
-            <Download className="h-5 w-5" />
+            <Upload className="h-5 w-5" />
           </button>
 
           {/* Retry connection button */}
